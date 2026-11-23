@@ -1,25 +1,35 @@
-# Panorama API
+# Terrain service API
 
-One endpoint. Give it a viewpoint, get back a rendered panorama, the peaks
-visible from it, and optionally a per-pixel distance buffer.
+Analysis over the elevation pyramid: a rendered panorama with the peaks visible
+from it, a viewshed overlay, sunrise and sunset over the terrain, and lookups of
+single peaks and saddles.
 
 ```
-POST /panorama      Content-Type: application/json
-GET  /health        -> "ok"
+POST /panorama              Content-Type: application/json
+POST /viewshed              Content-Type: application/json
+GET  /sun                   sunrise and sunset over the terrain
+GET  /progress/{token}      a render's progress, server-sent events
+GET  /peak/{osm_id}         GeoJSON
+GET  /peak/{osm_id}/route   GeoJSON
+GET  /saddle/{osm_id}       GeoJSON
+GET  /health                -> "ok"
 ```
 
 ## Where it runs
 
-`dem-pyramid serve` on fm6, bound to `127.0.0.1:3100` — loopback only, not
-reachable from outside the host.
+`dem-pyramid serve` on fm6, bound to `127.0.0.1:3100`, and published at
+`https://terrain.freemap.sk` by the nginx vhost in `deploy/`.
 
-**Clients do not call it directly.** The service is deliberately policy-free:
-its limits bound how much work one request can demand, not who may demand it.
-`freemap-v3-api` proxies it and clamps quality per user, the same way it
-already gates elevation sources on `premiumExpiration` — for example
-`supersample 3` / `step 0.1` for anonymous users and `9` / `0.05` for premium.
+**Clients call it directly.** It takes no authentication: the service is
+deliberately policy-free, its limits bounding how much work one request can
+demand, not who may demand it. What holds an account to its tier is the client
+— freemap-v3-react asks a free account for the free quality. The vhost rate-
+limits per IP, answers CORS only for the Freemap web origins (a native app,
+sending no `Origin`, is unaffected), and forces queue priority to 0; a higher
+priority must come over loopback (see [Queueing and
+cancellation](#queueing-and-cancellation)).
 
-Renders are serialised server-side (one at a time by default), so the proxy
+Renders are serialised server-side (one at a time by default), so a client
 should expect to queue.
 
 ## Request
@@ -1515,8 +1525,13 @@ split the image client-side.
 
 ## Not implemented yet
 
-- **Sun path** — the data is there in the distance buffer, the projection is not
-  written.
+- **OpenAPI** — this file is the only reference; nothing machine-readable is
+  served. `utoipa` (derived schemas, `#[utoipa::path]` per handler, the spec at
+  `/openapi.json`) fits axum, but every response here is built with
+  `serde_json::json!` and would need a typed struct first, `Request` and
+  `ViewshedRequest` carry their limits only as code, and the multipart
+  responses of `/panorama` and `/viewshed` and the event stream of `/progress`
+  have to be described by hand. Worth it for all endpoints or none.
 - **Caching or precomputation** — every request renders from scratch, which is
   why latency is seconds. Plan the UI around an explicit action with progress
   rather than something firing on map movement.
