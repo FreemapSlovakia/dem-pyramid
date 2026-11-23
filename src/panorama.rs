@@ -1143,13 +1143,17 @@ fn measure_depth(
 /// sharper it is, so the value at the exact point reliably sits below where a
 /// person would stand -- which puts nearby rock above the eye.
 fn viewpoint_elevation(pyr: &mut Pyramid, p: &Params) -> Result<f64> {
-    let (ex, ey) = lonlat_to_merc(p.lon, p.lat);
+    ground_elevation(pyr, p.lon, p.lat, p.eye_search_radius)
+}
+
+fn ground_elevation(pyr: &mut Pyramid, lon: f64, lat: f64, search_radius: f64) -> Result<f64> {
+    let (ex, ey) = lonlat_to_merc(lon, lat);
     let at_point = pyr
         .sample_finest(ex, ey)
         .context("viewpoint has no elevation data")?;
 
     // Mercator metres are ground metres divided by cos(lat).
-    let r = p.eye_search_radius / p.lat.to_radians().cos();
+    let r = search_radius / lat.to_radians().cos();
     let mut best = at_point;
     if r > 0.0 {
         for k in 0..8 {
@@ -1160,6 +1164,72 @@ fn viewpoint_elevation(pyr: &mut Pyramid, p: &Params) -> Result<f64> {
         }
     }
     Ok(best)
+}
+
+/// No ground stands higher, so a ray may stop once even this could not top
+/// the horizon it has.
+const HIGHEST_GROUND: f64 = 8849.0;
+
+/// The eye's elevation, as a render places it.
+pub fn eye_elevation(
+    root: &Path,
+    doc: &Doc,
+    lon: f64,
+    lat: f64,
+    eye_height: f64,
+    eye_search_radius: f64,
+) -> Result<f64> {
+    let mut pyr = Pyramid::open(root, doc)?;
+    Ok(ground_elevation(&mut pyr, lon, lat, eye_search_radius)? + eye_height)
+}
+
+/// The true horizon angle, degrees, along each bearing: what `march_ray`
+/// tracks as `max_real`, in the same geometry and levels. `None` where the
+/// ray found no ground at all.
+pub fn horizon(
+    root: &Path,
+    doc: &Doc,
+    (lon, lat): (f64, f64),
+    eye: f64,
+    range: f64,
+    bearings: &[f64],
+) -> Result<Vec<Option<f64>>> {
+    let (coarsest, finest) = (doc.grid.coarsest_level, doc.grid.finest_level);
+
+    // The pool it runs on, which a caller may have made smaller.
+    let chunk = bearings.len().div_ceil(rayon::current_num_threads()).max(1);
+
+    let parts = bearings
+        .par_chunks(chunk)
+        .map(|azs| -> Result<Vec<Option<f64>>> {
+            let mut pyr = Pyramid::open(root, doc)?;
+            Ok(azs
+                .iter()
+                .map(|&az| {
+                    let mut max = f64::NEG_INFINITY;
+                    let mut d = ground_res(finest, lat);
+                    while d < range {
+                        let drop = curvature_drop(d);
+                        if max.is_finite()
+                            && ((HIGHEST_GROUND - eye - drop) / d).atan().to_degrees() <= max
+                        {
+                            break;
+                        }
+                        let z = level_for(d, lat, coarsest, finest);
+                        let (plon, plat) = destination(lon, lat, az, d);
+                        let (sx, sy) = lonlat_to_merc(plon, plat);
+                        if let Some(h) = pyr.sample(z, sx, sy) {
+                            max = max.max(((h - eye - drop) / d).atan().to_degrees());
+                        }
+                        d += ground_res(z, lat);
+                    }
+                    max.is_finite().then_some(max)
+                })
+                .collect())
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok(parts.concat())
 }
 
 /// Render the panorama, streaming one output column at a time.

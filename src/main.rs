@@ -26,6 +26,7 @@ mod queue;
 mod rank;
 mod saddles;
 mod server;
+mod sun;
 mod viewshed;
 
 #[derive(Parser)]

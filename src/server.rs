@@ -349,6 +349,7 @@ pub async fn serve(
     let app = Router::new()
         .route("/panorama", post(panorama_route))
         .route("/viewshed", post(viewshed_route))
+        .route("/sun", axum::routing::get(sun_route))
         .route("/progress/{token}", axum::routing::get(progress_route))
         .route("/peak/{osm_id}", axum::routing::get(peak_route))
         .route("/peak/{osm_id}/route", axum::routing::get(route_route))
@@ -465,6 +466,148 @@ async fn lookup(
                 format!("{what} lookup failed"),
             )
                 .into_response()
+        }
+    }
+}
+
+/// Days a `/sun` request may ask about: the forecast's 16 and then some.
+const MAX_SUN_DAYS: usize = 31;
+
+#[derive(Deserialize)]
+struct SunQuery {
+    lon: f64,
+    lat: f64,
+    /// The days' edges, epoch ms, comma-separated: n + 1 of them for n days.
+    days: String,
+    #[serde(default = "d_eye")]
+    eye: f64,
+    #[serde(default = "d_eye_radius")]
+    eye_search_radius: f64,
+    #[serde(default = "d_range")]
+    range: f64,
+}
+
+/// Each day's sunrise and sunset over the terrain. Free and outside the render
+/// queue, so it runs on a pool of its own: two cores at most, whatever is asked.
+async fn sun_route(
+    State(ctx): State<Ctx>,
+    axum::extract::Query(q): axum::extract::Query<SunQuery>,
+) -> Response {
+    for (name, v) in [
+        ("lon", q.lon),
+        ("lat", q.lat),
+        ("eye", q.eye),
+        ("eye_search_radius", q.eye_search_radius),
+        ("range", q.range),
+    ] {
+        if !v.is_finite() {
+            return bad(format!("{name} must be a finite number"));
+        }
+    }
+    if !(-85.0..=85.0).contains(&q.lat) || !(-180.0..=180.0).contains(&q.lon) {
+        return bad("lon or lat out of range");
+    }
+    if !(0.0..=100.0).contains(&q.eye) {
+        return bad("eye must lie within 0..100 m");
+    }
+    if !(0.0..=200.0).contains(&q.eye_search_radius) {
+        return bad("eye_search_radius must lie within 0..200 m");
+    }
+    if !(1_000.0..=400_000.0).contains(&q.range) {
+        return bad("range must lie within 1000..400000 m");
+    }
+
+    let Ok(bounds) = q
+        .days
+        .split(',')
+        .map(|s| s.trim().parse::<i64>())
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return bad("days is a list of epoch milliseconds");
+    };
+    if !(2..=MAX_SUN_DAYS + 1).contains(&bounds.len()) {
+        return bad(format!("days is 2..{} edges", MAX_SUN_DAYS + 1));
+    }
+    // 1900 to 2200, where the sun's series holds.
+    if bounds
+        .iter()
+        .any(|&t| !(-2_208_988_800_000..=7_258_118_400_000).contains(&t))
+    {
+        return bad("days must lie within 1900..2200");
+    }
+    // Each a day or so: a forecast's day is 23 to 25 hours across DST.
+    if bounds
+        .windows(2)
+        .any(|w| !(3_600_000..=26 * 3_600_000).contains(&(w[1] - w[0])))
+    {
+        return bad("days must ascend, each 1..26 h long");
+    }
+
+    // A burst waits here rather than queueing on the pool. Owned and moved into
+    // the job, so a client hanging up doesn't free it while the job still runs.
+    static SUNS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+        std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(2)));
+    let Ok(permit) = SUNS.clone().acquire_owned().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+
+    let (root, doc, credits) = (ctx.root.clone(), ctx.doc.clone(), ctx.credits.clone());
+    let built = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
+        let _permit = permit;
+        // Two cores of its own rather than the global pool, so a free request
+        // takes no more than that from a render.
+        static POOL: std::sync::LazyLock<rayon::ThreadPool> = std::sync::LazyLock::new(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .expect("sun thread pool")
+        });
+        let (answer, sources) = POOL.install(|| -> Result<_> {
+            let answer = crate::sun::sun_days(
+                &root,
+                &doc,
+                q.lon,
+                q.lat,
+                q.eye,
+                q.eye_search_radius,
+                q.range,
+                &bounds,
+            )?;
+            let mut sources: Vec<credit::Seen> = Vec::new();
+            for &(from, fov) in &answer.arcs {
+                for s in credit::sources_seen(&doc, &credits, q.lon, q.lat, q.range, from, fov) {
+                    if !sources.iter().any(|t| t.source == s.source) {
+                        sources.push(s);
+                    }
+                }
+            }
+            Ok((answer, sources))
+        })?;
+        Ok(serde_json::json!({
+            "elevation": (answer.eye * 10.0).round() / 10.0,
+            "days": answer.days,
+            "sources": sources,
+        }))
+    })
+    .await;
+
+    match built {
+        Ok(Ok(v)) => (
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                // Terrain changes only with a pyramid rebuild, and the days
+                // asked about are in the URL.
+                (header::CACHE_CONTROL, "public, max-age=604800"),
+            ],
+            v.to_string(),
+        )
+            .into_response(),
+        Ok(Err(e)) if e.to_string().contains("no elevation data") => {
+            (StatusCode::NOT_FOUND, "no elevation data here").into_response()
+        }
+        failed => {
+            eprintln!("sun failed: {failed:?}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "sun failed").into_response()
         }
     }
 }

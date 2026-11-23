@@ -1218,6 +1218,54 @@ can see more than you can, sometimes much more.
 GEDTM30 elsewhere. The [coverage](#where-it-runs) applies here as it does to
 panoramas.
 
+## `GET /sun`
+
+Each day's sunrise and sunset over the terrain: when the sun's upper limb
+first clears the skyline and last drops behind it. Free and outside the render
+queue.
+
+`GET /sun?lon=19.94&lat=49.18&days=1782079200000,1782165600000,...`
+
+| Parameter | Default | |
+|---|---|---|
+| `lon`, `lat` | — | Viewpoint, degrees. |
+| `days` | — | The days' edges, epoch ms, comma-separated: n + 1 for n days, 1–31 days, each 1–26 h long, within 1900–2200. The caller's local midnights, so time zones stay with the caller. |
+| `eye`, `eye_search_radius`, `range` | 1.7, 10, 300000 | As for [`/panorama`](#request). |
+
+```json
+{
+  "elevation": 1012.3,
+  "days": [{ "rise": 1782105912000, "set": null, "hidden": false }],
+  "sources": [{ "source": "sk", "attributions": [] }]
+}
+```
+
+- `elevation`: the eye, metres — ground (local maximum within
+  `eye_search_radius`) plus `eye`.
+- `rise`, `set`: epoch ms, to the second. `null` where the skyline can't say:
+  no coverage at that bearing, a polar day or night, or a horizon above 35°.
+- `hidden`: the sun stays behind the terrain all day — the skyline read and
+  above it throughout −3°..35°, and the sun never higher. A gap in coverage on
+  its path leaves this `false`. Both times are then `null`.
+- `sources`: the models along the bearings looked at, credited as in a
+  panorama's `meta`.
+
+A viewpoint with no elevation data is a 404.
+
+**How it is found.** The sun is followed minute by minute through limb
+altitudes −3° to 35°. Rays every 1° across all the bearings it takes there
+find each crossing roughly; rays every 0.05° within 1.5° of those bearings
+then place it, shared by days that cross near each other, and each crossing is
+bisected to under a second. A crossing found where the fine rays end draws more
+of them past that edge, up to three times. A request casts at most 2000 fine
+rays, earliest days first; later days read the coarse rays wherever no fine ones
+were cast, and only the far days of a long request reach that. At most
+two requests compute at once, on a pool of two threads, so `/sun` takes no
+more than two cores from a render. The horizon is the angle a panorama's skyline shows
+without a `depth_lift`; the sun's position is apparent and topocentric, with
+astronomical refraction. A notch or spike narrower than the 1° coarse rays,
+away from any rough crossing, can be missed.
+
 ## `GET /peak/{osm_id}`
 
 One peak from the peaks file by its OSM node id, as a GeoJSON feature with
