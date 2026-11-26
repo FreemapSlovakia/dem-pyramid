@@ -352,12 +352,12 @@ impl Level {
         let block = self.block_at(key)?;
 
         let v = block[(py % BLOCK) * BLOCK + (px % BLOCK)];
-        // 0 is the reserved nodata of the uint16 decimetre encoding.
-        if v == 0 {
-            None
-        } else {
-            Some(f64::from(v) * 0.1 - 500.0)
-        }
+        // 0 is the reserved nodata of the uint16 decimetre encoding, and the
+        // index has already fallen through every source by priority -- so it
+        // means sea, not a gap. As 0 m the surface runs to the true horizon;
+        // as None it stopped wherever a source last zero-filled the water, and
+        // that edge rendered as a raised skyline.
+        Some(if v == 0 { 0.0 } else { f64::from(v) * 0.1 - 500.0 })
     }
 
     /// Bilinear sample at a Web Mercator position.
