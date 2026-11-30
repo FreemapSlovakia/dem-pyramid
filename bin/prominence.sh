@@ -66,7 +66,8 @@ fi
 ogr2ogr -f CSV /vsistdout/ "$tmp" -sql \
   "SELECT osm_id, name, ele_osm, ele, better_top_ele, better_top_lon, better_top_lat
      FROM peaks WHERE better_top_ele IS NOT NULL ORDER BY better_top_ele DESC" |
-  sed 's/^/beside a higher top: /'
+  sed 's/^/beside a higher top: /' ||
+  echo "prominence: the higher-top report failed" >&2 # must not discard the run
 
 mv "$tmp" "$OUT"
 echo "prominence: $n prominences -> $OUT"
