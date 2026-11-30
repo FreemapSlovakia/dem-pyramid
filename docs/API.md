@@ -1016,6 +1016,10 @@ quantisation never floors real ground onto that sentinel. Ground closer than
 `near_m` saturates at `near_m` rather than reading as sky, so from a normal eye
 height the bottom of the frame is terrain at 10 m, not a hole.
 
+A pixel holds the nearest ground inside it, except the topmost ground pixel of
+each column, which holds the farthest: that is the skyline, and over a sea or
+a plain one pixel there can span tens of kilometres up to the horizon.
+
 Logarithmic because the useful precision is relative — a metre matters at 200 m
 and is meaningless at 200 km. One unit is 0.0162% of the distance, so
 `depth_step: 4` is ±6 m at 20 km.

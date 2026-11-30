@@ -847,8 +847,18 @@ fn march_ray(
                         filled_from = full_start;
                     }
                     last_visible = d;
+                } else if filled_from < height && d <= last_visible * 1.05 {
+                    // The same surface still rising inside the partial row: over
+                    // a sea or a plain the whole run to the horizon can. Not
+                    // across a hidden gap, which would hand a near crest's row
+                    // to the range behind it.
+                    col.dist[filled_from] = d;
+                    col.cover[filled_from] = (filled_from as f64 + 1.0 - f) as f32;
+                    last_visible = d;
                 }
                 // Once the column is full, no farther sample can add to it.
+                // TODO a partial row 0 stops here too, keeping its first distance
+                // rather than the horizon; marching on would cost the hot loop.
                 if filled_from == 0 {
                     break;
                 }
@@ -1656,6 +1666,7 @@ pub fn render(
             let mut column = Column::new(sub_h);
             let mut shaded: Vec<Vec<(f64, f64, f64)>> = Vec::with_capacity(ssx as usize);
             let mut nearest = vec![f64::INFINITY; out_h];
+            let mut farthest = vec![f64::INFINITY; out_h];
 
             for local in 0..cols {
                 cancel.check()?;
@@ -1665,6 +1676,7 @@ pub fn render(
                 let oc = start + local;
                 shaded.clear();
                 nearest.fill(f64::INFINITY);
+                farthest.fill(f64::INFINITY);
                 for k in 0..ssx {
                     column.dist.fill(f64::INFINITY);
                     column.cover.fill(0.0);
@@ -1708,18 +1720,36 @@ pub fn render(
                     // Depth takes the nearest sub-sample rather than the mean:
                     // averaging across a silhouette would report a distance at
                     // which there is no terrain at all.
-                    for (orow, near) in nearest.iter_mut().enumerate() {
+                    for (orow, (near, far)) in nearest.iter_mut().zip(&mut farthest).enumerate() {
+                        let mut ray_far = f64::NEG_INFINITY;
                         for sy in 0..ssy as usize {
                             let d = column.dist[orow * ssy as usize + sy];
                             if d < *near {
                                 *near = d;
                             }
+                            if d.is_finite() && d > ray_far {
+                                ray_far = d;
+                            }
+                        }
+                        // Farthest down each ray, nearest across them: one ray
+                        // past a summit's shoulder must not speak for the pixel.
+                        if ray_far.is_finite() && ray_far < *far {
+                            *far = ray_far;
                         }
                     }
                     shaded.push(shade_column(&column, p, lut.as_ref(), alt_step, sub_h));
                 }
+                // Except the skyline row, which takes the farthest: only sky is
+                // above it, and at a grazing horizon its nearest sample can be
+                // tens of kilometres short of the horizon it shows.
+                let skyline = nearest.iter().position(|d| d.is_finite());
                 for (orow, near) in nearest.iter().enumerate() {
-                    depth[orow * cols + local] = encode_depth(*near);
+                    let d = if Some(orow) == skyline {
+                        farthest[orow]
+                    } else {
+                        *near
+                    };
+                    depth[orow * cols + local] = encode_depth(d);
                 }
 
                 // Box-average the ssx x ssy block behind each output pixel.
