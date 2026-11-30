@@ -314,7 +314,14 @@ struct Node {
     ele_osm: Option<String>,
     lon: f64,
     lat: f64,
+    /// Where it is measured: the node, unless an override places its
+    /// summit elsewhere.
+    at: (f64, f64),
 }
+
+/// How far around a summit a higher top is looked for when the node's
+/// `ele` says its summit should be higher than measured.
+const BETTER_TOP_M: f64 = 500.0;
 
 /// Below this a summit barely rises from the ground around it -- a shoulder
 /// or a spur somebody named -- and the node keeps its own position.
@@ -375,6 +382,9 @@ struct Measured {
     route: Vec<(f64, f64)>,
     /// Index of the OSM saddle at the col.
     saddle: Option<usize>,
+    /// A higher top near the summit that the node's `ele` fits better: its
+    /// elevation and lon/lat. The node probably names it.
+    better_top: Option<(f64, f64, f64)>,
 }
 
 impl Measured {
@@ -394,6 +404,7 @@ impl Measured {
             isolation_sources: Vec::new(),
             route: Vec::new(),
             saddle: None,
+            better_top: None,
         }
     }
 }
@@ -736,7 +747,7 @@ fn summit_ele(datasets: &Datasets, x: f64, y: f64, radius: f64) -> Option<(f64, 
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn measure(pyr: &mut Pyramid, ds: &Datasets, n: &Node, finest: u32, coarsest: u32) -> Measured {
-    let (x, y) = lonlat_to_merc(n.lon, n.lat);
+    let (x, y) = lonlat_to_merc(n.at.0, n.at.1);
     // Cells within `m` ground metres. Under a cell it rounds to 0, so a flood
     // restarting on a coarser level starts from the summit's own cell.
     let reach = |z: u32, m: f64| (m / ground_res(z, n.lat)).round() as i64;
@@ -774,6 +785,7 @@ fn measure(pyr: &mut Pyramid, ds: &Datasets, n: &Node, finest: u32, coarsest: u3
     // above it proves higher ground there, and the summit's own massif --
     // averaged lower -- never does.
     let summit_h = full.map_or(top, |(e, ..)| e.max(top));
+    let better_top = better_top(pyr, ds, n, (zs, summit), summit_h, coarsest);
 
     let stages: Vec<(u32, usize)> = STAGES
         .into_iter()
@@ -872,7 +884,73 @@ fn measure(pyr: &mut Pyramid, ds: &Datasets, n: &Node, finest: u32, coarsest: u3
         isolation_sources: isolation_m.map_or_else(Vec::new, |r| ds.used(&disc((sx, sy), r))),
         route: found.map(|c| c.route).unwrap_or_default(),
         saddle: None,
+        better_top,
     }
+}
+
+/// A top within `BETTER_TOP_M` of the summit, at least 2 m higher, that the
+/// node's `ele` -- 3 m or more above the summit -- fits better: a node on a
+/// knoll beside the real top, as where a survey pillar marks a lower point
+/// than the summit.
+#[allow(clippy::cast_possible_truncation)]
+fn better_top(
+    pyr: &mut Pyramid,
+    ds: &Datasets,
+    n: &Node,
+    (z, summit): (u32, (i64, i64)),
+    summit_h: f64,
+    coarsest: u32,
+) -> Option<(f64, f64, f64)> {
+    let ele: f64 = n
+        .ele_osm
+        .as_deref()?
+        .trim()
+        .replace(',', ".")
+        .parse()
+        .ok()?;
+    if ele - summit_h < 3.0 {
+        return None;
+    }
+    let r = (BETTER_TOP_M / ground_res(z, n.lat)).round() as i64;
+    let (c, _, _) = snap_far(&mut Level { pyr, z, coarsest }, summit, r)?;
+    if c == summit {
+        return None;
+    }
+    let (cx, cy) = pyr.cell_centre(z, c.0, c.1)?;
+    let (h, px, py, _) = summit_ele(ds, cx, cy, 1.5 * level_res(z))?;
+    if h - summit_h < 2.0 || (ele - h).abs() >= (ele - summit_h).abs() {
+        return None;
+    }
+    let (lon, lat) = crate::grid::merc_to_lonlat(px, py);
+    Some((h, lon, lat))
+}
+
+/// Summit positions the run is told to measure some nodes at instead of
+/// their own: the `position` rows of the overrides file,
+/// `osm_id,position,<lon> <lat>,source,name`.
+pub fn read_positions(path: &Path) -> Result<HashMap<i64, (f64, f64)>> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("{}", path.display()))?;
+    let mut out = HashMap::new();
+    for line in text.lines().skip(1) {
+        let mut f = line.splitn(5, ',');
+        let (Some(id), Some("position"), Some(value)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        let id: i64 = id
+            .trim()
+            .parse()
+            .with_context(|| format!("override osm_id {id}"))?;
+        let mut v = value.split_whitespace().map(str::parse::<f64>);
+        let (Some(Ok(lon)), Some(Ok(lat)), None) = (v.next(), v.next(), v.next()) else {
+            anyhow::bail!("override {id}: position wants \"<lon> <lat>\", got {value:?}");
+        };
+        anyhow::ensure!(
+            (-180.0..=180.0).contains(&lon) && (-90.0..=90.0).contains(&lat),
+            "override {id}: position {lon} {lat} is not on the globe"
+        );
+        out.insert(id, (lon, lat));
+    }
+    Ok(out)
 }
 
 /// How far from a col an OSM saddle may lie and still be taken for it, at
@@ -1066,6 +1144,7 @@ fn read_nodes(path: &Path, bbox: Option<[f64; 4]>) -> Result<Vec<Node>> {
             ele_osm: field(&f, "ele_osm"),
             lon,
             lat,
+            at: (lon, lat),
         });
     }
     Ok(out)
@@ -1115,6 +1194,9 @@ fn write(
             ("isolation_sources", OGRFieldType::OFTString),
             ("col_osm_id", OGRFieldType::OFTInteger64),
             ("col_name", OGRFieldType::OFTString),
+            ("better_top_ele", OGRFieldType::OFTReal),
+            ("better_top_lon", OGRFieldType::OFTReal),
+            ("better_top_lat", OGRFieldType::OFTReal),
         ] {
             FieldDefn::new(name, ty)?.add_to_layer(&layer)?;
         }
@@ -1161,6 +1243,11 @@ fn write(
                 if let Some(name) = &s.name {
                     f.set_field_string(19, name)?;
                 }
+            }
+            if let Some((ele, lon, lat)) = m.better_top {
+                f.set_field_double(20, tenth(ele))?;
+                f.set_field_double(21, lon)?;
+                f.set_field_double(22, lat)?;
             }
 
             // Moved only onto national data: GEDTM30 places a summit tens to
@@ -1295,6 +1382,7 @@ pub fn run(
     root: &Path,
     doc: &Doc,
     credits: &Credits,
+    positions: &HashMap<i64, (f64, f64)>,
     input: &Path,
     output: &Path,
     bbox: Option<[f64; 4]>,
@@ -1307,6 +1395,11 @@ pub fn run(
         output.display()
     );
     let mut nodes = read_nodes(input, bbox)?;
+    for n in &mut nodes {
+        if let Some(&at) = positions.get(&n.osm_id) {
+            n.at = at;
+        }
+    }
     anyhow::ensure!(
         !nodes.is_empty(),
         "no peaks in {}{}",
@@ -1444,7 +1537,7 @@ pub fn run(
     let count = |q: Quality| measured.iter().filter(|m| m.quality == q).count();
     println!(
         "{total} peaks: {} found, {} weak, {} on a slope, {} sharing a summit, {} without data; \
-         {} with prominence, {} at an OSM saddle, {:.0} s -> {}",
+         {} with prominence, {} at an OSM saddle, {} beside a higher top their ele fits, {:.0} s -> {}",
         count(Quality::Found),
         count(Quality::Weak),
         count(Quality::Edge),
@@ -1452,6 +1545,7 @@ pub fn run(
         count(Quality::None),
         measured.iter().filter(|m| m.prominence.is_some()).count(),
         measured.iter().filter(|m| m.saddle.is_some()).count(),
+        measured.iter().filter(|m| m.better_top.is_some()).count(),
         t0.elapsed().as_secs_f64(),
         output.display()
     );
@@ -1601,5 +1695,31 @@ mod tests {
             simplify(&line, 0.5),
             vec![(0.0, 0.0), (2.0, 0.0), (4.0, 10.0)]
         );
+    }
+
+    /// Only `position` rows are read, the name may hold commas, and a value
+    /// off the globe is refused.
+    #[test]
+    fn position_overrides() {
+        let dir = std::env::temp_dir().join(format!("overrides-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("o.csv");
+        std::fs::write(
+            &p,
+            "osm_id,field,value,source,name\n\
+             1,prominence,4696,https://x,Mont Blanc\n\
+             2,position,20.135131 48.884655,DMR 5.0,Hoľa, Kráľova\n",
+        )
+        .unwrap();
+        let got = read_positions(&p).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[&2], (20.135131, 48.884655));
+        std::fs::write(
+            &p,
+            "osm_id,field,value,source,name\n3,position,200 48,x,y\n",
+        )
+        .unwrap();
+        assert!(read_positions(&p).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

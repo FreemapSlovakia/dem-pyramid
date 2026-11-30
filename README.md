@@ -80,7 +80,9 @@ to `PEAKS_UPDATE_NOTIFY_EMAIL` in `/etc/freemap.conf`, or to the Wikimedia
 import's recipient. `prominence.sh` fills what a run
 cannot measure from `data/peak-overrides.csv` — published values, each with
 its source — only where the run left a value null, and replaces `peaks.gpkg`
-by a rename, which `serve` picks up without a restart.
+by a rename, which `serve` picks up without a restart. A `position` row there
+measures a node's summit elsewhere than the node, for one placed on a lower
+knoll beside it; the mail lists the nodes whose `ele` fits such a top.
 
 `index.sh` takes levels to narrow it. Each level is written to a temporary file and moved into place,
 so killing it leaves the previous index; a full run takes minutes.

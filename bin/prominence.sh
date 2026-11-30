@@ -28,13 +28,15 @@ flock -n 9 || {
 trap 'rm -f "$tmp"' EXIT
 rm -f "$tmp"
 
-"$TOOL" prominence --input "$IN" --output "$tmp"
+"$TOOL" prominence --input "$IN" --output "$tmp" --overrides "$OVERRIDES"
 
 # Through GDAL, whose SQL functions the GeoPackage's triggers need.
 # The name is last, where `read` leaves whatever commas it holds.
 tail -n +2 "$OVERRIDES" | while IFS=, read -r osm_id field value _source _name; do
   case "$field" in
   prominence | isolation_m) ;;
+  # Read by dem-tool itself, which measures the node there.
+  position) continue ;;
   *)
     echo "prominence: unknown override field $field" >&2
     exit 1
@@ -58,6 +60,13 @@ if [ -e "$OUT" ]; then
   fi
   cp -p "$OUT" "$DEM_ROOT/peaks.old.gpkg"
 fi
+
+# Nodes whose `ele` fits a higher top near them: probably placed on a lower
+# knoll, for a look and maybe a position override.
+ogr2ogr -f CSV /vsistdout/ "$tmp" -sql \
+  "SELECT osm_id, name, ele_osm, ele, better_top_ele, better_top_lon, better_top_lat
+     FROM peaks WHERE better_top_ele IS NOT NULL ORDER BY better_top_ele DESC" |
+  sed 's/^/beside a higher top: /'
 
 mv "$tmp" "$OUT"
 echo "prominence: $n prominences -> $OUT"

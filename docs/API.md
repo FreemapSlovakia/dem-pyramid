@@ -1316,6 +1316,7 @@ national data, else the OSM node. Fields as for a panorama's
 | `col_ele`, `col_lon`, `col_lat` | the key col: its height and the centre of the cell it was found on, `prom_res_m` across. Null without a prominence, and for an island, whose col is the sea |
 | `ele_source`, `prominence_sources`, `isolation_sources` | the datasets each value was computed from, comma-separated; see [Prominence](#prominence) |
 | `col_osm_id`, `col_name` | the OSM `natural=saddle` or `mountain_pass=yes` node nearest the key col, within 200 m or twice `prom_res_m`, whichever is more — by where the DTM puts the saddle (see [`GET /saddle`](#get-saddleosm_id)). Null where none is |
+| `better_top_ele`, `better_top_lon`, `better_top_lat` | a top within 500 m of the summit, at least 2 m higher, that the node's `ele` — 3 m or more above the summit — fits better: the node probably sits on a lower knoll beside what it names. Null otherwise |
 
 `404` for an id the peaks file does not hold, or when the service runs without
 one; `400` for an id that is not a number.

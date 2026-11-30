@@ -92,6 +92,9 @@ enum Command {
         /// value was computed from.
         #[arg(long, env = "ELEVATION_SOURCES_DIR", default_value = credit::DEFAULT_DIR)]
         elevation_sources: PathBuf,
+        /// Overrides file whose `position` rows place nodes' summits.
+        #[arg(long)]
+        overrides: Option<PathBuf>,
     },
     /// Serve panoramas over HTTP.
     Serve {
@@ -527,6 +530,7 @@ fn main() -> Result<()> {
             output,
             bbox,
             elevation_sources,
+            overrides,
         } => {
             let bbox = match bbox {
                 Some(spec) => {
@@ -551,7 +555,11 @@ fn main() -> Result<()> {
             coverage::attach(&mut doc);
             let entries = credit::load_entries(&elevation_sources)?;
             let credits = credit::credits_of(&doc.sources, &entries);
-            prominence::run(&cli.root, &doc, &credits, &input, &output, bbox)?;
+            let positions = match &overrides {
+                Some(p) => prominence::read_positions(p)?,
+                None => std::collections::HashMap::new(),
+            };
+            prominence::run(&cli.root, &doc, &credits, &positions, &input, &output, bbox)?;
         }
         Command::IndexPlan { elevation_sources } => {
             let entries = credit::load_entries(&elevation_sources)?;

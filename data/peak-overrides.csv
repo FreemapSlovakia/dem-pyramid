@@ -15,3 +15,4 @@ osm_id,field,value,source,name
 2143279229,isolation_m,62000,https://www.wikidata.org/wiki/Q596485#P2659,Sarektjåkkå
 281399025,prominence,4696,https://en.wikipedia.org/wiki/Mont_Blanc,Mont Blanc
 281936304,prominence,4741,https://en.wikipedia.org/wiki/Mount_Elbrus,Elbrus
+26863430,position,20.135131 48.884655,https://www.openstreetmap.org/node/26863430 (highest point per ÚGKK DMR 5.0; the survey pillar marks a knoll 3.7 m lower),Kráľova hoľa

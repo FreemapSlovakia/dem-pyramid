@@ -32,7 +32,10 @@ latest() {
 if [ "$outcome" = succeeded ]; then
   subject="Peaks update succeeded on $(hostname)"
   body="$(latest peaks | grep -E '^peaks: ' || true)
-$(latest prominence | grep -E ' peaks: | saddles: |^prominence: ' || true)"
+$(latest prominence | grep -E ' peaks: | saddles: |^prominence: ' || true)
+
+Beside a higher top their ele fits (osm_id, name, ele_osm, ele, the top's ele, lon, lat):
+$(latest prominence | sed -n 's/^beside a higher top: //p' | tail -n +2 | head -n 30)"
 else
   subject="Peaks update FAILED on $(hostname)"
   # run.sh writes a step's status when it ends; a missing one never ended.
