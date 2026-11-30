@@ -102,15 +102,22 @@ pub fn load_entries(dir: &Path) -> Result<Vec<Entry>> {
         let parsed: SourceJson = serde_json::from_str(&text)
             .with_context(|| format!("{}: not a source.json", path.display()))?;
 
+        let dir = subdir
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+
+        // The ocean's 0 m stays out: the pyramid reads nodata as the sea, which
+        // a prominence flood must stop at rather than cross.
+        let mercator =
+            id_of(&dir) != "ocean" && subdir.join("mercator.tif").symlink_metadata().is_ok();
+
         entries.push(Entry {
-            dir: subdir
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
+            dir,
             path: subdir.clone(),
             attributions: parsed.attributions,
-            mercator: subdir.join("mercator.tif").symlink_metadata().is_ok(),
+            mercator,
         });
     }
 
