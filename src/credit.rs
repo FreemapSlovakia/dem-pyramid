@@ -108,10 +108,13 @@ pub fn load_entries(dir: &Path) -> Result<Vec<Entry>> {
             .to_string_lossy()
             .into_owned();
 
-        // The ocean's 0 m stays out: the pyramid reads nodata as the sea, which
-        // a prominence flood must stop at rather than cross.
-        let mercator =
-            id_of(&dir) != "ocean" && subdir.join("mercator.tif").symlink_metadata().is_ok();
+        // The ocean's 0 m stays out, and the GEDTM30 fills that reach it: the
+        // pyramid reads nodata as the sea, which a prominence flood must stop at
+        // rather than cross.
+        let id = id_of(&dir);
+        let mercator = id != "ocean"
+            && !id.starts_with("gedtm30_fill_")
+            && subdir.join("mercator.tif").symlink_metadata().is_ok();
 
         entries.push(Entry {
             dir,

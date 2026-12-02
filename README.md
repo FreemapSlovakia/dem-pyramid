@@ -98,7 +98,8 @@ The sources are not configured here. They come from
 [`elevation-sources`](https://github.com/FreemapSlovakia/elevation-sources),
 checked out on fm6: every dataset that links a `mercator.tif` — the raster
 terrain-tiles serves — is in the pyramid, read from that raster, except
-`ocean`, whose 0 m would let a prominence flood cross the sea; its
+`ocean` and the `gedtm30_fill_*` gap fills, whose 0 m would let a prominence
+flood cross the sea; its
 directory's number is its priority (`010-sk` outranks `990-gedtm30`), and its
 `source.json` credits it. The id is the directory without its number:
 `100-es-30` is `es_30`. Everything else is measured from the raster whenever
