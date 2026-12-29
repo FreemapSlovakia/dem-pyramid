@@ -83,6 +83,9 @@ its source — only where the run left a value null, and replaces `peaks.gpkg`
 by a rename, which `serve` picks up without a restart. A `position` row there
 measures a node's summit elsewhere than the node, for one placed on a lower
 knoll beside it; the mail lists the nodes whose `ele` fits such a top.
+A named node whose mountain has a slightly higher top nearby is measured there
+without a row (the `TWIN_TOP_*` constants in `src/prominence.rs`); rows
+are for what that misses or gets wrong, and win over it.
 
 `index.sh` takes levels to narrow it. Each level is written to a temporary file and moved into place,
 so killing it leaves the previous index; a full run takes minutes.

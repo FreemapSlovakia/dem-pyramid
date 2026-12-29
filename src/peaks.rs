@@ -208,6 +208,10 @@ pub struct Peak {
     /// slope.
     #[serde(serialize_with = "round::opt_d1")]
     pub prom_dist_m: Option<f64>,
+    /// Whether the summit was deliberately taken away from the node, on a
+    /// twin top or by an override, which makes a large `prom_dist_m` no
+    /// reason for doubt.
+    pub summit_moved: bool,
     /// Ground metres to the nearest ground higher than the summit.
     #[serde(serialize_with = "round::opt_d1")]
     pub isolation_m: Option<f64>,
@@ -285,6 +289,8 @@ pub fn load(path: &Path, lon: f64, lat: f64, range: f64) -> Result<Vec<Peak>> {
             // is empty: "no prominence known" is not "prominence 0".
             prominence: f.get(6).and_then(|s| s.parse().ok()),
             prom_dist_m: f.get(7).and_then(|s| s.parse().ok()),
+            // The last column, after the geometry's two.
+            summit_moved: f.get(25).is_some_and(|s| !s.is_empty()),
             summit_ele: f.get(8).and_then(|s| s.parse().ok()),
             isolation_m: f.get(9).and_then(|s| s.parse().ok()),
             prom_res_m: f.get(10).and_then(|s| s.parse().ok()),
@@ -512,6 +518,7 @@ fn vars(k: &Peak) -> crate::rank::Vars {
         revealed: k.revealed,
         prominence: k.prominence,
         prom_dist: k.prom_dist_m,
+        summit_moved: k.summit_moved,
         isolation: k.isolation_m,
     }
 }
@@ -596,6 +603,7 @@ mod tests {
             dominance,
             prominence: None,
             prom_dist_m: None,
+            summit_moved: false,
             isolation_m: None,
             prom_res_m: None,
             summit: None,

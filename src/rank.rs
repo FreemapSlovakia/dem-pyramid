@@ -50,6 +50,7 @@ pub enum Var {
     Revealed,
     Prominence,
     PromDist,
+    SummitMoved,
     Isolation,
 }
 
@@ -68,6 +69,7 @@ impl Var {
             // field is how a client ends up learning the schema by dumping
             // keys from a response.
             "prom_dist_m" => Var::PromDist,
+            "summit_moved" => Var::SummitMoved,
             "isolation_m" => Var::Isolation,
             _ => return None,
         })
@@ -76,7 +78,8 @@ impl Var {
     /// For the error message, so a typo is answered with the alternatives
     /// rather than with a shrug.
     pub const NAMES: &'static str = "dominance, distance, altitude, ele, x, y, \
-                                     revealed, prominence, prom_dist_m, isolation_m";
+                                     revealed, prominence, prom_dist_m, \
+                                     summit_moved, isolation_m";
 }
 
 /// What one peak looks like to a formula.
@@ -99,6 +102,7 @@ pub struct Vars {
     pub revealed: bool,
     pub prominence: Option<f64>,
     pub prom_dist: Option<f64>,
+    pub summit_moved: bool,
     pub isolation: Option<f64>,
 }
 
@@ -114,6 +118,7 @@ impl Vars {
             Var::Revealed => Some(f64::from(u8::from(self.revealed))),
             Var::Prominence => self.prominence,
             Var::PromDist => self.prom_dist,
+            Var::SummitMoved => Some(f64::from(u8::from(self.summit_moved))),
             Var::Isolation => self.isolation,
         }
     }
@@ -616,6 +621,7 @@ mod tests {
             revealed: false,
             prominence: None,
             prom_dist: None,
+            summit_moved: false,
             isolation: None,
         }
     }

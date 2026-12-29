@@ -722,9 +722,9 @@ reaches is a `400` now rather than a surprise at whichever viewpoint first
 takes that path.
 
 **Properties.** `dominance` `distance` `altitude` `ele` `x` `y` `revealed`
-`prominence` `prom_dist_m` `isolation_m`. Spelled exactly as the payload spells
-them.
-`revealed` is 0 or 1, so weight it arithmetically.
+`prominence` `prom_dist_m` `summit_moved` `isolation_m`. Spelled exactly as
+the payload spells them. `revealed` and `summit_moved` are 0 or 1, so weight
+them arithmetically.
 
 **Nulls are real.** `prominence`, `prom_dist_m` and `isolation_m` are null
 wherever no summit was found near the peak's node (see `summit`), and
@@ -801,6 +801,7 @@ and with `max_peaks: 0` it decides nothing at all.
 | `dominance` | **metres** the summit stands above the terrain around it, **signed**, measured from this viewpoint |
 | `prominence` | **metres** of topographic prominence, precomputed and viewpoint-independent, or **`null`** where it is unknown — never "prominence 0"; see [Prominence](#prominence) |
 | `prom_dist_m` | **metres** between the OSM node and the DTM summit the values were measured at, or `null` where no summit was found near the node |
+| `summit_moved` | `true` where the summit was deliberately taken away from the node, on a twin top or by an override, so a large `prom_dist_m` is no reason for doubt; see [Prominence](#prominence) |
 | `rank` | the value this peak was ordered by — whatever `peak_rank` computed, or the built-in criterion where none was given. Returned so an ordering can be **inspected rather than inferred**: send a formula and read back what it produced for each peak. A client that re-ranks can reuse it instead of recomputing. Peaks are sorted by it, descending |
 
 This is what makes a summit worth a label: one standing clear of its
@@ -941,7 +942,19 @@ panoramas are rendered from; nothing is computed per request.
 
 Each OSM peak is moved to the highest ground within 100 m of its node on the
 national DTM, or within 250 m where only GEDTM30 covers it — or where the
-national data ends within 100 m of it, at a border or a coast. From there a flood
+national data ends within 100 m of it, at a border or a coast.
+
+A mountain can have two near-equal tops and be named on the lower one. So on
+national data a **named** peak is measured at the highest top within 500 m of
+that summit where it is at most 10 m higher, lies across a col less than 30 m
+deep, is a top and not a slope rising on past the search, stands out more than the
+peak's own summit does, and has no other named peak nearer to it. All its values, its
+position and its route are then that top's, `prom_dist_m` says how far it lies
+from the node, and an unnamed peak on it is `shared`. A reviewed override can
+place a summit too; [`GET /peak`](#get-peakosm_id)'s `summit_moved` tells
+which.
+
+From the summit a flood
 spreads, always into the highest cell beside it, until it first reaches ground
 higher than the summit; the lowest height it passed on the way is the **key
 col**, and prominence is the summit's full-resolution elevation less the col.
@@ -1317,6 +1330,7 @@ national data, else the OSM node. Fields as for a panorama's
 | `ele_source`, `prominence_sources`, `isolation_sources` | the datasets each value was computed from, comma-separated; see [Prominence](#prominence) |
 | `col_osm_id`, `col_name` | the OSM `natural=saddle` or `mountain_pass=yes` node nearest the key col, within 200 m or twice `prom_res_m`, whichever is more — by where the DTM puts the saddle (see [`GET /saddle`](#get-saddleosm_id)). Null where none is |
 | `better_top_ele`, `better_top_lon`, `better_top_lat` | a top within 500 m of the summit, at least 2 m higher, that the node's `ele` — 3 m or more above the summit — fits better: the node probably sits on a lower knoll beside what it names. Null otherwise |
+| `summit_moved` | why the summit is not the one beside the node: `twin_top` or `override`; see [Prominence](#prominence). Null where it is |
 
 `404` for an id the peaks file does not hold, or when the service runs without
 one; `400` for an id that is not a number.

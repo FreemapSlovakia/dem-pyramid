@@ -314,9 +314,75 @@ struct Node {
     ele_osm: Option<String>,
     lon: f64,
     lat: f64,
-    /// Where it is measured: the node, unless an override places its
-    /// summit elsewhere.
-    at: (f64, f64),
+    /// Where an override places its summit, be it at the node.
+    position: Option<(f64, f64)>,
+}
+
+/// How far from its own summit, and how much higher, a top may be for a named
+/// node to be measured there: a mountain of two near-equal tops, named on the
+/// lower one.
+const TWIN_TOP_M: f64 = 500.0;
+const TWIN_TOP_RISE_M: f64 = 10.0;
+/// A node's own summit standing this clear of the higher top is a mountain
+/// of its own.
+const TWIN_TOP_COL_M: f64 = 30.0;
+
+/// A named node's id, lon and lat.
+type NamedNode = (i64, f64, f64);
+
+/// The named nodes, by position.
+struct Named(FxHashMap<(i64, i64), Vec<NamedNode>>);
+
+impl Named {
+    /// Degrees a bucket spans: more ground than two `TWIN_TOP_M` as far
+    /// poleward as 80 degrees.
+    const BUCKET: f64 = 0.06;
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn bucket(lon: f64, lat: f64) -> (i64, i64) {
+        (
+            (lon / Self::BUCKET).floor() as i64,
+            (lat / Self::BUCKET).floor() as i64,
+        )
+    }
+
+    fn new(nodes: &[Node]) -> Self {
+        let mut out: FxHashMap<_, Vec<_>> = FxHashMap::default();
+        for n in nodes.iter().filter(|n| n.name.is_some()) {
+            out.entry(Self::bucket(n.lon, n.lat))
+                .or_default()
+                .push((n.osm_id, n.lon, n.lat));
+        }
+        Self(out)
+    }
+
+    /// Whether a named node other than `osm_id` lies within `m` of a point.
+    fn other_within(&self, osm_id: i64, (lon, lat): (f64, f64), m: f64) -> bool {
+        let (bx, by) = Self::bucket(lon, lat);
+        (-1..=1)
+            .flat_map(|dy| (-1..=1).map(move |dx| (bx + dx, by + dy)))
+            .filter_map(|b| self.0.get(&b))
+            .flatten()
+            .any(|&(id, x, y)| id != osm_id && great_circle(lon, lat, x, y) <= m)
+    }
+}
+
+/// Why a node was measured at a summit other than the one beside it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Moved {
+    /// A `position` override.
+    Override,
+    /// `twin_top` found it.
+    TwinTop,
+}
+
+impl Moved {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Override => "override",
+            Self::TwinTop => "twin_top",
+        }
+    }
 }
 
 /// How far around a summit a higher top is looked for when the node's
@@ -385,6 +451,7 @@ struct Measured {
     /// A higher top near the summit that the node's `ele` fits better: its
     /// elevation and lon/lat. The node probably names it.
     better_top: Option<(f64, f64, f64)>,
+    moved: Option<Moved>,
 }
 
 impl Measured {
@@ -405,6 +472,7 @@ impl Measured {
             route: Vec::new(),
             saddle: None,
             better_top: None,
+            moved: None,
         }
     }
 }
@@ -745,9 +813,30 @@ fn summit_ele(datasets: &Datasets, x: f64, y: f64, radius: f64) -> Option<(f64, 
     Some((top, px, py, win.source))
 }
 
+fn measure(
+    pyr: &mut Pyramid,
+    ds: &Datasets,
+    named: &Named,
+    n: &Node,
+    finest: u32,
+    coarsest: u32,
+) -> Measured {
+    let at = n.position.unwrap_or((n.lon, n.lat));
+    let moved = n.position.map(|_| Moved::Override);
+    measure_at(pyr, ds, named, n, (at, moved), finest, coarsest)
+}
+
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn measure(pyr: &mut Pyramid, ds: &Datasets, n: &Node, finest: u32, coarsest: u32) -> Measured {
-    let (x, y) = lonlat_to_merc(n.at.0, n.at.1);
+fn measure_at(
+    pyr: &mut Pyramid,
+    ds: &Datasets,
+    named: &Named,
+    n: &Node,
+    (at, moved): ((f64, f64), Option<Moved>),
+    finest: u32,
+    coarsest: u32,
+) -> Measured {
+    let (x, y) = lonlat_to_merc(at.0, at.1);
     // Cells within `m` ground metres. Under a cell it rounds to 0, so a flood
     // restarting on a coarser level starts from the summit's own cell.
     let reach = |z: u32, m: f64| (m / ground_res(z, n.lat)).round() as i64;
@@ -785,6 +874,17 @@ fn measure(pyr: &mut Pyramid, ds: &Datasets, n: &Node, finest: u32, coarsest: u3
     // above it proves higher ground there, and the summit's own massif --
     // averaged lower -- never does.
     let summit_h = full.map_or(top, |(e, ..)| e.max(top));
+    if moved.is_none()
+        && let Some((top, depth)) = twin_top(pyr, ds, named, n, (zs, summit), summit_h, coarsest)
+    {
+        let to = (top, Some(Moved::TwinTop));
+        let twin = measure_at(pyr, ds, named, n, to, finest, coarsest);
+        // One that stands out less than the node's own summit is a bump on
+        // the way to higher ground, not what its mountain culminates in.
+        if twin.quality == Quality::Found && twin.prominence.is_some_and(|p| p > depth) {
+            return twin;
+        }
+    }
     let better_top = better_top(pyr, ds, n, (zs, summit), summit_h, coarsest);
 
     let stages: Vec<(u32, usize)> = STAGES
@@ -885,7 +985,58 @@ fn measure(pyr: &mut Pyramid, ds: &Datasets, n: &Node, finest: u32, coarsest: u3
         route: found.map(|c| c.route).unwrap_or_default(),
         saddle: None,
         better_top,
+        moved,
     }
+}
+
+/// The top a named node's mountain culminates in, where that is not the one
+/// beside the node but one `TWIN_TOP_RISE_M` higher at most within
+/// `TWIN_TOP_M` of it, across a col less than `TWIN_TOP_COL_M` deep, and no
+/// other named node is nearer that top; with the col's depth below the node's
+/// own summit. Only on national data: GEDTM30's error is as large as the rise.
+#[allow(clippy::cast_possible_truncation)]
+fn twin_top(
+    pyr: &mut Pyramid,
+    ds: &Datasets,
+    named: &Named,
+    n: &Node,
+    (z, summit): (u32, (i64, i64)),
+    summit_h: f64,
+    coarsest: u32,
+) -> Option<((f64, f64), f64)> {
+    if n.name.is_none() || z <= GEDTM30_LEVEL {
+        return None;
+    }
+    let reach = |m: f64| (m / ground_res(z, n.lat)).round() as i64;
+    let mut level = Level { pyr, z, coarsest };
+    let (c, cell_h) = snap(&mut level, summit, reach(TWIN_TOP_M))?;
+    // Ground rising on past the search is a slope, not a top.
+    if c == summit || snap(&mut level, c, reach(SNAP_M))?.0 != c {
+        return None;
+    }
+    // By the cell, as floods tell higher ground: a top only its highest pixel
+    // puts above the summit does not limit the summit's values.
+    if cell_h <= summit_h {
+        return None;
+    }
+    // Towards ground as high as the top, which must be the top itself: the
+    // first ground above the summit may lie another way, over another col.
+    let (Flood::Col(col, reached), _) = flood(&mut level, summit, cell_h.next_down(), STAGES[0].1)
+    else {
+        return None;
+    };
+    let depth = summit_h - col;
+    if reached != c || depth >= TWIN_TOP_COL_M {
+        return None;
+    }
+    let (cx, cy) = pyr.cell_centre(z, c.0, c.1)?;
+    let (h, px, py, _) = summit_ele(ds, cx, cy, 1.5 * level_res(z))?;
+    if h <= summit_h || h - summit_h > TWIN_TOP_RISE_M {
+        return None;
+    }
+    let top = crate::grid::merc_to_lonlat(px, py);
+    let from_node = great_circle(n.lon, n.lat, top.0, top.1);
+    (!named.other_within(n.osm_id, top, from_node)).then_some((top, depth))
 }
 
 /// A top within `BETTER_TOP_M` of the summit, at least 2 m higher, that the
@@ -1144,7 +1295,7 @@ fn read_nodes(path: &Path, bbox: Option<[f64; 4]>) -> Result<Vec<Node>> {
             ele_osm: field(&f, "ele_osm"),
             lon,
             lat,
-            at: (lon, lat),
+            position: None,
         });
     }
     Ok(out)
@@ -1197,6 +1348,7 @@ fn write(
             ("better_top_ele", OGRFieldType::OFTReal),
             ("better_top_lon", OGRFieldType::OFTReal),
             ("better_top_lat", OGRFieldType::OFTReal),
+            ("summit_moved", OGRFieldType::OFTString),
         ] {
             FieldDefn::new(name, ty)?.add_to_layer(&layer)?;
         }
@@ -1248,6 +1400,9 @@ fn write(
                 f.set_field_double(20, tenth(ele))?;
                 f.set_field_double(21, lon)?;
                 f.set_field_double(22, lat)?;
+            }
+            if let Some(moved) = m.moved {
+                f.set_field_string(23, moved.name())?;
             }
 
             // Moved only onto national data: GEDTM30 places a summit tens to
@@ -1396,9 +1551,7 @@ pub fn run(
     );
     let mut nodes = read_nodes(input, bbox)?;
     for n in &mut nodes {
-        if let Some(&at) = positions.get(&n.osm_id) {
-            n.at = at;
-        }
+        n.position = positions.get(&n.osm_id).copied();
     }
     anyhow::ensure!(
         !nodes.is_empty(),
@@ -1418,6 +1571,7 @@ pub fn run(
 
     let (finest, coarsest) = (doc.grid.finest_level, doc.grid.coarsest_level);
     let datasets = Datasets::new(doc, credits);
+    let named = Named::new(&nodes);
     let mut measured: Vec<Measured> = nodes
         .par_chunks(64)
         .map_init(
@@ -1426,7 +1580,7 @@ pub fn run(
                 let pyr = pyr.as_mut().map_err(|e| anyhow::anyhow!("{e:#}"))?;
                 let out = chunk
                     .iter()
-                    .map(|n| measure(pyr, &datasets, n, finest, coarsest))
+                    .map(|n| measure(pyr, &datasets, &named, n, finest, coarsest))
                     .collect();
                 let d = done.fetch_add(chunk.len(), Atomic::Relaxed) + chunk.len();
                 if d / 20_000 != (d - chunk.len()) / 20_000 {
@@ -1444,11 +1598,17 @@ pub fn run(
     // the nearest keeps the values, the others are left without rather than
     // lent a summit that is not theirs.
     // By position, so two nodes find one summit whichever level each
-    // snapped on.
+    // snapped on. A node moved there comes first, by an override before all:
+    // the summit is its mountain's, however near another node marks it.
     let at = |m: &Measured| m.pos.map(|(lon, lat)| (lon.to_bits(), lat.to_bits()));
     let mut nearest: HashMap<(u64, u64), (usize, f64)> = HashMap::new();
     for (i, m) in measured.iter().enumerate() {
         if let (Some(s), Some(d)) = (at(m), m.dist_m) {
+            let d = match m.moved {
+                Some(Moved::Override) => -2.0,
+                Some(Moved::TwinTop) => -1.0,
+                None => d,
+            };
             let e = nearest.entry(s).or_insert((i, d));
             if d < e.1 {
                 *e = (i, d);
@@ -1537,7 +1697,8 @@ pub fn run(
     let count = |q: Quality| measured.iter().filter(|m| m.quality == q).count();
     println!(
         "{total} peaks: {} found, {} weak, {} on a slope, {} sharing a summit, {} without data; \
-         {} with prominence, {} at an OSM saddle, {} beside a higher top their ele fits, {:.0} s -> {}",
+         {} with prominence, {} at an OSM saddle, {} beside a higher top their ele fits, \
+         {} moved to a twin top, {:.0} s -> {}",
         count(Quality::Found),
         count(Quality::Weak),
         count(Quality::Edge),
@@ -1546,6 +1707,10 @@ pub fn run(
         measured.iter().filter(|m| m.prominence.is_some()).count(),
         measured.iter().filter(|m| m.saddle.is_some()).count(),
         measured.iter().filter(|m| m.better_top.is_some()).count(),
+        measured
+            .iter()
+            .filter(|m| m.moved == Some(Moved::TwinTop))
+            .count(),
         t0.elapsed().as_secs_f64(),
         output.display()
     );
@@ -1695,6 +1860,29 @@ mod tests {
             simplify(&line, 0.5),
             vec![(0.0, 0.0), (2.0, 0.0), (4.0, 10.0)]
         );
+    }
+
+    /// The node itself does not count, nor one farther than asked, and a
+    /// neighbour across a bucket's edge does.
+    #[test]
+    fn a_nearer_named_node_is_found() {
+        let node = |osm_id, name: Option<&str>, lon, lat| Node {
+            osm_id,
+            name: name.map(Into::into),
+            kind: None,
+            ele_osm: None,
+            lon,
+            lat,
+            position: None,
+        };
+        // 0.004 degrees of longitude at 49N is 292 m.
+        let named = Named::new(&[
+            node(1, Some("A"), 0.058, 49.0),
+            node(2, Some("B"), 0.062, 49.0),
+            node(3, None, 0.0581, 49.0),
+        ]);
+        assert!(named.other_within(1, (0.058, 49.0), 300.0));
+        assert!(!named.other_within(1, (0.058, 49.0), 280.0));
     }
 
     /// Only `position` rows are read, the name may hold commas, and a value
