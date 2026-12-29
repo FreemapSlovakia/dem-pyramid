@@ -344,20 +344,30 @@ impl Level {
         self.last.as_ref().and_then(|(_, b)| b.as_deref())
     }
 
-    fn value_at(&mut self, px: usize, py: usize) -> Option<f64> {
-        if px >= self.w || py >= self.h {
-            return None;
-        }
-        let key = ((px / BLOCK) as i64, (py / BLOCK) as i64);
-        let block = self.block_at(key)?;
+    /// The cell's height, `None` past the raster and where no source has data.
+    fn data_at(&mut self, px: usize, py: usize) -> Option<f64> {
+        let v = self.raw_at(px, py)?;
+        (v != 0).then(|| f64::from(v) * 0.1 - 500.0)
+    }
 
-        let v = block[(py % BLOCK) * BLOCK + (px % BLOCK)];
+    fn value_at(&mut self, px: usize, py: usize) -> Option<f64> {
+        let v = self.raw_at(px, py)?;
         // 0 is the reserved nodata of the uint16 decimetre encoding, and the
         // index has already fallen through every source by priority -- so it
         // means sea, not a gap. As 0 m the surface runs to the true horizon;
         // as None it stopped wherever a source last zero-filled the water, and
         // that edge rendered as a raised skyline.
         Some(if v == 0 { 0.0 } else { f64::from(v) * 0.1 - 500.0 })
+    }
+
+    fn raw_at(&mut self, px: usize, py: usize) -> Option<u16> {
+        if px >= self.w || py >= self.h {
+            return None;
+        }
+        let key = ((px / BLOCK) as i64, (py / BLOCK) as i64);
+        let block = self.block_at(key)?;
+
+        Some(block[(py % BLOCK) * BLOCK + (px % BLOCK)])
     }
 
     /// Bilinear sample at a Web Mercator position.
@@ -477,7 +487,7 @@ impl Pyramid {
     pub(crate) fn cell(&mut self, z: u32, px: i64, py: i64) -> Option<f64> {
         let i = self.level(z)?;
         let (px, py) = (usize::try_from(px).ok()?, usize::try_from(py).ok()?);
-        self.levels[i].value_at(px, py)
+        self.levels[i].data_at(px, py)
     }
 
     /// Whether cell (`px`, `py`) lies within level `z`'s raster.
