@@ -29,6 +29,7 @@ use crate::blocks::{self, BLOCK, Block, BlockCache};
 use crate::config::{Doc, ground_res};
 use crate::grid::lonlat_to_merc;
 use crate::peaks::Peak;
+use crate::prominence::GEDTM30_LEVEL;
 
 const EARTH_R: f64 = 6371000.0;
 /// Refraction coefficient. The apparent horizon moves by about half a pixel at
@@ -377,14 +378,7 @@ impl Level {
     /// identical cell and the horizon comes out as flat runs with sudden steps.
     /// Interpolating removes that without touching the marching logic.
     fn sample(&mut self, x: f64, y: f64) -> Option<f64> {
-        let fx = (x - self.gt[0]) / self.gt[1] - 0.5;
-        let fy = (y - self.gt[3]) / self.gt[5] - 0.5;
-        if fx < 0.0 || fy < 0.0 {
-            return None;
-        }
-        let (x0, y0) = (fx.floor(), fy.floor());
-        let (tx, ty) = (fx - x0, fy - y0);
-        let (x0, y0) = (x0 as usize, y0 as usize);
+        let ((x0, y0), t) = self.cell_under(x, y)?;
 
         let v00 = self.value_at(x0, y0);
         match (
@@ -393,16 +387,44 @@ impl Level {
             self.value_at(x0, y0 + 1),
             self.value_at(x0 + 1, y0 + 1),
         ) {
-            (Some(a), Some(b), Some(c), Some(d)) => Some(
-                a * (1.0 - tx) * (1.0 - ty)
-                    + b * tx * (1.0 - ty)
-                    + c * (1.0 - tx) * ty
-                    + d * tx * ty,
-            ),
+            (Some(a), Some(b), Some(c), Some(d)) => Some(bilinear([a, b, c, d], t)),
             // At a coverage edge, fall back to nearest rather than losing the
             // sample entirely.
             _ => v00,
         }
+    }
+
+    /// [`Self::sample`] where every cell it reads holds data, else `None`.
+    fn sample_data(&mut self, x: f64, y: f64) -> Option<f64> {
+        let ((x0, y0), t) = self.cell_under(x, y)?;
+        Some(bilinear(
+            [
+                self.data_at(x0, y0)?,
+                self.data_at(x0 + 1, y0)?,
+                self.data_at(x0, y0 + 1)?,
+                self.data_at(x0 + 1, y0 + 1)?,
+            ],
+            t,
+        ))
+    }
+
+    /// Whether the cell a position lies in holds data.
+    fn has_data(&mut self, x: f64, y: f64) -> bool {
+        let px = (x - self.gt[0]) / self.gt[1];
+        let py = (y - self.gt[3]) / self.gt[5];
+        px >= 0.0 && py >= 0.0 && self.data_at(px as usize, py as usize).is_some()
+    }
+
+    /// The top left of the four cells around a position, and how far into
+    /// them it lies.
+    fn cell_under(&self, x: f64, y: f64) -> Option<((usize, usize), (f64, f64))> {
+        let fx = (x - self.gt[0]) / self.gt[1] - 0.5;
+        let fy = (y - self.gt[3]) / self.gt[5] - 0.5;
+        if fx < 0.0 || fy < 0.0 {
+            return None;
+        }
+        let (x0, y0) = (fx.floor(), fy.floor());
+        Some(((x0 as usize, y0 as usize), (fx - x0, fy - y0)))
     }
 
     /// A full BLOCK x BLOCK tile, so indexing stays uniform, with the ragged
@@ -436,6 +458,10 @@ impl Level {
     }
 }
 
+fn bilinear([a, b, c, d]: [f64; 4], (tx, ty): (f64, f64)) -> f64 {
+    a * (1.0 - tx) * (1.0 - ty) + b * tx * (1.0 - ty) + c * (1.0 - tx) * ty + d * tx * ty
+}
+
 /// The pyramid, coarsest-first so fallback is a forward scan.
 pub(crate) struct Pyramid {
     levels: Vec<Level>, // ascending z
@@ -459,7 +485,29 @@ impl Pyramid {
 
     /// Sample at the requested level, falling back to coarser levels where the
     /// finer ones are sparse (national data absent, GEDTM30 present).
+    ///
+    /// Finer than GEDTM30 a nodata cell may be land past the edge of national
+    /// data, so those levels are passed over there. Where GEDTM30's level has
+    /// no land either it is the sea, and they keep their 0 m: a blend of
+    /// coarser cells would raise the water beside a cliff.
     pub(crate) fn sample(&mut self, want_z: u32, x: f64, y: f64) -> Option<f64> {
+        let mut want_z = want_z;
+        let fine = want_z > GEDTM30_LEVEL;
+        for l in self.levels.iter_mut().rev().filter(|_| fine) {
+            if l.z > want_z {
+                continue;
+            }
+            if l.z > GEDTM30_LEVEL {
+                if let Some(v) = l.sample_data(x, y) {
+                    return Some(v);
+                }
+                continue;
+            }
+            if l.z == GEDTM30_LEVEL && l.has_data(x, y) {
+                want_z = GEDTM30_LEVEL;
+            }
+            break;
+        }
         let mut idx = self.levels.iter().rposition(|l| l.z <= want_z).unwrap_or(0);
         loop {
             if let Some(v) = self.levels[idx].sample(x, y) {
@@ -1166,7 +1214,12 @@ fn viewpoint_elevation(pyr: &mut Pyramid, p: &Params) -> Result<f64> {
     ground_elevation(pyr, p.lon, p.lat, p.eye_search_radius)
 }
 
-fn ground_elevation(pyr: &mut Pyramid, lon: f64, lat: f64, search_radius: f64) -> Result<f64> {
+pub(crate) fn ground_elevation(
+    pyr: &mut Pyramid,
+    lon: f64,
+    lat: f64,
+    search_radius: f64,
+) -> Result<f64> {
     let (ex, ey) = lonlat_to_merc(lon, lat);
     let at_point = pyr
         .sample_finest(ex, ey)
@@ -1225,31 +1278,39 @@ pub fn horizon(
             let mut pyr = Pyramid::open(root, doc)?;
             Ok(azs
                 .iter()
-                .map(|&az| {
-                    let mut max = f64::NEG_INFINITY;
-                    let mut d = ground_res(finest, lat);
-                    while d < range {
-                        let drop = curvature_drop(d);
-                        if max.is_finite()
-                            && ((HIGHEST_GROUND - eye - drop) / d).atan().to_degrees() <= max
-                        {
-                            break;
-                        }
-                        let z = level_for(d, lat, coarsest, finest);
-                        let (plon, plat) = destination(lon, lat, az, d);
-                        let (sx, sy) = lonlat_to_merc(plon, plat);
-                        if let Some(h) = pyr.sample(z, sx, sy) {
-                            max = max.max(((h - eye - drop) / d).atan().to_degrees());
-                        }
-                        d += ground_res(z, lat);
-                    }
-                    max.is_finite().then_some(max)
-                })
+                .map(|&az| horizon_ray(&mut pyr, (coarsest, finest), (lon, lat), eye, range, az))
                 .collect())
         })
         .collect::<Result<Vec<_>>>()?;
 
     Ok(parts.concat())
+}
+
+/// One bearing of [`horizon`]; `levels` are the coarsest and the finest.
+pub(crate) fn horizon_ray(
+    pyr: &mut Pyramid,
+    (coarsest, finest): (u32, u32),
+    (lon, lat): (f64, f64),
+    eye: f64,
+    range: f64,
+    az: f64,
+) -> Option<f64> {
+    let mut max = f64::NEG_INFINITY;
+    let mut d = ground_res(finest, lat);
+    while d < range {
+        let drop = curvature_drop(d);
+        if max.is_finite() && ((HIGHEST_GROUND - eye - drop) / d).atan().to_degrees() <= max {
+            break;
+        }
+        let z = level_for(d, lat, coarsest, finest);
+        let (plon, plat) = destination(lon, lat, az, d);
+        let (sx, sy) = lonlat_to_merc(plon, plat);
+        if let Some(h) = pyr.sample(z, sx, sy) {
+            max = max.max(((h - eye - drop) / d).atan().to_degrees());
+        }
+        d += ground_res(z, lat);
+    }
+    max.is_finite().then_some(max)
 }
 
 /// Render the panorama, streaming one output column at a time.

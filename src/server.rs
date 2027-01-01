@@ -303,6 +303,9 @@ pub struct Ctx {
     /// overlapping them trades latency for nothing. Priority-ordered, so a
     /// premium request does not queue behind anonymous ones.
     queue: Queue,
+    /// One `/sun/route` at a time: each fills that endpoint's pool, and one
+    /// waiting for the pool would spend its time budget there.
+    sun_routes: Arc<tokio::sync::Semaphore>,
     jobs: Jobs,
 }
 
@@ -342,14 +345,17 @@ pub async fn serve(
         credits: Arc::new(credits),
         peaks_file,
         queue: Queue::new(),
+        sun_routes: Arc::new(tokio::sync::Semaphore::new(1)),
         jobs: Jobs::new(),
     };
 
     let queue = ctx.queue.clone();
+    let sun_routes = ctx.sun_routes.clone();
     let app = Router::new()
         .route("/panorama", post(panorama_route))
         .route("/viewshed", post(viewshed_route))
         .route("/sun", axum::routing::get(sun_route))
+        .route("/sun/route", post(sun_along_route))
         .route("/progress/{token}", axum::routing::get(progress_route))
         .route("/peak/{osm_id}", axum::routing::get(peak_route))
         .route("/peak/{osm_id}/route", axum::routing::get(route_route))
@@ -381,6 +387,7 @@ pub async fn serve(
             // The listener closes with this future, so a queued request has
             // nowhere to send its answer.
             queue.shutdown();
+            sun_routes.close();
             println!("draining: not accepting new requests");
         })
         .await?;
@@ -607,6 +614,130 @@ async fn sun_route(
         }
         failed => {
             eprintln!("sun failed: {failed:?}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "sun failed").into_response()
+        }
+    }
+}
+
+/// Points a `/sun/route` request may ask about, a ray each.
+const MAX_SUN_POINTS: usize = 2000;
+/// How long one may compute. Points strewn far apart share no blocks, and would
+/// read the disk for minutes.
+const SUN_ROUTE_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+/// How long one may wait for its turn: behind a few that use up theirs.
+const SUN_ROUTE_WAIT: std::time::Duration = std::time::Duration::from_secs(50);
+/// Points its credits are gathered from: a route's neighbours look over the
+/// same models.
+const SUN_CREDIT_POINTS: usize = 64;
+
+#[derive(Deserialize)]
+struct SunRouteRequest {
+    /// `[lon, lat, epoch ms]` in the order they are passed.
+    points: Vec<(f64, f64, f64)>,
+    #[serde(default = "d_eye")]
+    eye: f64,
+    #[serde(default = "d_eye_radius")]
+    eye_search_radius: f64,
+    #[serde(default = "d_range")]
+    range: f64,
+}
+
+/// The sun and the skyline under it along a route. Free and outside the render
+/// queue, as `/sun` is.
+async fn sun_along_route(State(ctx): State<Ctx>, Json(req): Json<SunRouteRequest>) -> Response {
+    if !(1..=MAX_SUN_POINTS).contains(&req.points.len()) {
+        return bad(format!("points must be 1..{MAX_SUN_POINTS}"));
+    }
+    // NaN and infinities lie in no range.
+    if req
+        .points
+        .iter()
+        .any(|(lon, lat, _)| !(-180.0..=180.0).contains(lon) || !(-85.0..=85.0).contains(lat))
+    {
+        return bad("lon or lat out of range");
+    }
+    if req
+        .points
+        .iter()
+        .any(|(_, _, t)| !(-2_208_988_800_000.0..=7_258_118_400_000.0).contains(t))
+    {
+        return bad("times must lie within 1900..2200");
+    }
+    if !(0.0..=100.0).contains(&req.eye) {
+        return bad("eye must lie within 0..100 m");
+    }
+    if !(0.0..=200.0).contains(&req.eye_search_radius) {
+        return bad("eye_search_radius must lie within 0..200 m");
+    }
+    if !(1_000.0..=400_000.0).contains(&req.range) {
+        return bad("range must lie within 1000..400000 m");
+    }
+
+    let cancel = Cancel::default();
+    let _guard = CancelOnDrop(cancel.clone());
+
+    // Closed on shutdown.
+    let turn = ctx.sun_routes.clone().acquire_owned();
+    let Ok(Ok(permit)) = tokio::time::timeout(SUN_ROUTE_WAIT, turn).await else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "busy").into_response();
+    };
+
+    let (root, doc, credits) = (ctx.root.clone(), ctx.doc.clone(), ctx.credits.clone());
+    let work = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
+        let _permit = permit;
+        static POOL: std::sync::LazyLock<rayon::ThreadPool> = std::sync::LazyLock::new(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .expect("sun route thread pool")
+        });
+        let passed = POOL.install(|| {
+            crate::sun::along_route(
+                &root,
+                &doc,
+                &req.points,
+                req.eye,
+                req.eye_search_radius,
+                req.range,
+                &cancel,
+            )
+        })?;
+
+        // Only these had a ray to credit, and they may be a small part of it.
+        let lit: Vec<_> = req
+            .points
+            .iter()
+            .zip(&passed)
+            .filter(|(_, p)| p.horizon.is_some())
+            .collect();
+        let step = lit.len().div_ceil(SUN_CREDIT_POINTS).max(1);
+        let mut sources: Vec<credit::Seen> = Vec::new();
+        for (&(lon, lat, _), p) in lit.into_iter().step_by(step) {
+            for s in credit::sources_seen(&doc, &credits, lon, lat, req.range, p.azimuth, 0.0) {
+                if !sources.iter().any(|t| t.source == s.source) {
+                    sources.push(s);
+                }
+            }
+        }
+
+        let round = |v: f64| (v * 100.0).round() / 100.0;
+        Ok(serde_json::json!({
+            "azimuth": passed.iter().map(|p| round(p.azimuth)).collect::<Vec<_>>(),
+            "altitude": passed.iter().map(|p| round(p.altitude)).collect::<Vec<_>>(),
+            "horizon": passed.iter().map(|p| p.horizon.map(round)).collect::<Vec<_>>(),
+            "sources": sources,
+        }))
+    });
+
+    // Dropping the guard on the way out stops the work.
+    let Ok(built) = tokio::time::timeout(SUN_ROUTE_BUDGET, work).await else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "took too long").into_response();
+    };
+
+    match built {
+        Ok(Ok(v)) => Json(v).into_response(),
+        failed => {
+            eprintln!("sun along a route failed: {failed:?}");
             (StatusCode::INTERNAL_SERVER_ERROR, "sun failed").into_response()
         }
     }

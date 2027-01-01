@@ -8,6 +8,7 @@ single peaks and saddles.
 POST /panorama              Content-Type: application/json
 POST /viewshed              Content-Type: application/json
 GET  /sun                   sunrise and sunset over the terrain
+POST /sun/route             the sun and the skyline under it along a route
 GET  /progress/{token}      a render's progress, server-sent events
 GET  /peak/{osm_id}         GeoJSON
 GET  /peak/{osm_id}/route   GeoJSON
@@ -1292,6 +1293,43 @@ more than two cores from a render. The horizon is the angle a panorama's skyline
 without a `depth_lift`; the sun's position is apparent and topocentric, with
 astronomical refraction. A notch or spike narrower than the 1° coarse rays,
 away from any rough crossing, can be missed.
+
+## `POST /sun/route`
+
+Where the sun stands at each point of a route when it is passed, and how high
+the skyline reaches under it. Free and outside the render queue.
+
+```json
+{ "points": [[20.13, 49.16, 1782105912000], [20.14, 49.16, 1782106500000]] }
+```
+
+| Field | Default | |
+|---|---|---|
+| `points` | — | 1–2000 of `[lon, lat, epoch ms]`, within 1900–2200. |
+| `eye`, `eye_search_radius`, `range` | 1.7, 10, 300000 | As for [`/panorama`](#request). |
+
+```json
+{
+  "azimuth": [51.2, 57.9],
+  "altitude": [0.41, 5.37],
+  "horizon": [4.1, null],
+  "sources": [{ "source": "sk", "attributions": [] }]
+}
+```
+
+One value per point, in order, degrees to two decimals:
+
+- `azimuth`, `altitude`: the centre of the sun's disc, apparent, as `/sun` has
+  it. The disc's radius is 0.27°, so its upper limb clears the skyline where
+  `altitude + 0.27 > horizon`.
+- `horizon`: the skyline's altitude at that azimuth. `null` where there is no
+  elevation data, and where the upper limb is under −3°, which no skyline shows.
+- `sources`: the models the rays crossed, gathered from up to 64 of the points.
+
+One ray is cast per point. One request computes at a time, on a pool of two
+threads apart from `/sun`'s. Hanging up stops the work. 50 s of waiting for
+a turn, or 20 s of computing, is answered with a 503: points strewn far apart
+share no terrain.
 
 ## `GET /peak/{osm_id}`
 

@@ -6,11 +6,12 @@
 //! `sky/astro.ts` has them, so a panorama and a forecast agree.
 
 use anyhow::Result;
+use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use crate::config::Doc;
-use crate::panorama;
+use crate::panorama::{self, Cancel, Pyramid};
 
 const COARSE: f64 = 1.0;
 const FINE: f64 = 0.05;
@@ -404,6 +405,73 @@ pub fn sun_days(
     }
 
     Ok(Answer { eye, days, arcs })
+}
+
+/// The sun over one point of a route at the time it is passed, degrees.
+pub struct Passed {
+    pub azimuth: f64,
+    /// The disc's centre, apparent.
+    pub altitude: f64,
+    /// The skyline under the sun. `None` without elevation data, and where the
+    /// sun is too low for any skyline to show it.
+    pub horizon: Option<f64>,
+}
+
+/// The sun along a route of `(lon, lat, epoch ms)`: one ray per point, towards
+/// where the sun stands then.
+pub fn along_route(
+    root: &Path,
+    doc: &Doc,
+    points: &[(f64, f64, f64)],
+    eye_height: f64,
+    eye_search_radius: f64,
+    range: f64,
+    cancel: &Cancel,
+) -> Result<Vec<Passed>> {
+    let levels = (doc.grid.coarsest_level, doc.grid.finest_level);
+
+    // Neighbours share the blocks their rays cross, so each thread keeps to
+    // one stretch of the route.
+    let chunk = points.len().div_ceil(rayon::current_num_threads()).max(1);
+
+    let parts = points
+        .par_chunks(chunk)
+        .map(|stretch| -> Result<Vec<Passed>> {
+            let mut pyr = Pyramid::open(root, doc)?;
+            stretch
+                .iter()
+                .map(|&(lon, lat, time)| {
+                    cancel.check()?;
+                    let (azimuth, altitude, radius) = sun_position(time, lat, lon);
+                    let horizon = if altitude + radius < ALT_LOW {
+                        None
+                    } else {
+                        // Its only error is a point without elevation data.
+                        panorama::ground_elevation(&mut pyr, lon, lat, eye_search_radius)
+                            .ok()
+                            .and_then(|ground| {
+                                let eye = ground + eye_height;
+                                panorama::horizon_ray(
+                                    &mut pyr,
+                                    levels,
+                                    (lon, lat),
+                                    eye,
+                                    range,
+                                    azimuth,
+                                )
+                            })
+                    };
+                    Ok(Passed {
+                        azimuth,
+                        altitude,
+                        horizon,
+                    })
+                })
+                .collect()
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok(parts.into_iter().flatten().collect())
 }
 
 #[cfg(test)]
